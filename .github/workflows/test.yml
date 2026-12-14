@@ -1,0 +1,36 @@
+name: Tests
+
+# The verify action's own suite (post_check + workflow contracts). Kept
+# dependency-light and read-only: no secrets, no checks: write.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.14"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --quiet \
+            "pytest==9.1.1" \
+            "cryptography==50.0.1" \
+            "PyYAML==6.0.3" \
+            "sigstore==4.5.1"
+
+      - name: Import the bundle verifier (lazy sigstore import smoke)
+        run: python -c "import verify_runner_bundle; print('import ok')"
+
+      - name: Run tests
+        run: python -m pytest tests -q

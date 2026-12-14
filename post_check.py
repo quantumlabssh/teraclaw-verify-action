@@ -2,8 +2,11 @@
 """Verify a signed TeraClaw receipt and post the GitHub check run.
 
 The check conclusion is derived from the DSSE envelope, never from a
-workspace-writable ``check.json``. The subject commit must equal the event's
-head SHA, so a receipt for another commit cannot post ``success``.
+workspace-writable ``check.json``. The envelope signature is verified
+against the caller's pinned trusted public key (``--trusted-public-key``),
+never against the key embedded in the envelope itself. The subject commit
+must equal the event's head SHA, so a receipt for another commit cannot
+post ``success``.
 
 This helper is standalone so the public action repo does not depend on the
 private engine package.
@@ -75,8 +78,18 @@ def verify_receipt(
     head_sha: str,
     repository: str = "",
     repository_id: int = 0,
+    trusted_public_key_b64: str = "",
 ) -> dict[str, Any]:
-    """Verify the envelope and return the check conclusion plus a summary."""
+    """Verify the envelope and return the check conclusion plus a summary.
+
+    The signature is verified against the caller's pinned trusted public
+    key, never against a key taken from the envelope: anyone able to write
+    ``receipt.json`` could otherwise mint a self-signed envelope whose
+    embedded key "verifies" itself. ``trusted_public_key_b64`` is required;
+    a missing or malformed pin fails closed.
+    """
+    import hmac
+
     from cryptography.hazmat.primitives.asymmetric import ed25519
 
     envelope = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -97,7 +110,25 @@ def verify_receipt(
     signature_b64 = str(entry.get("sig") or "")
     if not public_b64 or not signature_b64:
         raise ValueError("receipt signature is incomplete")
-    public = ed25519.Ed25519PublicKey.from_public_bytes(_b64decode(public_b64))
+    trusted_b64 = str(trusted_public_key_b64 or "").strip()
+    if not trusted_b64:
+        raise ValueError(
+            "no trusted receipt public key configured "
+            "(--trusted-public-key / TERACLAW_RECEIPT_PUBLIC_KEY_B64)"
+        )
+    try:
+        trusted_raw = _b64decode(trusted_b64)
+    except Exception as exc:
+        raise ValueError("trusted receipt public key is not valid base64") from exc
+    if len(trusted_raw) != 32:
+        raise ValueError("trusted receipt public key must be 32 raw Ed25519 bytes")
+    try:
+        envelope_raw = _b64decode(public_b64)
+    except Exception as exc:
+        raise ValueError("receipt signer key is not valid base64") from exc
+    if not hmac.compare_digest(envelope_raw, trusted_raw):
+        raise ValueError("receipt signer is not the pinned trusted key")
+    public = ed25519.Ed25519PublicKey.from_public_bytes(trusted_raw)
     try:
         public.verify(_b64decode(signature_b64), _pae(PAYLOAD_TYPE, payload))
     except Exception as exc:
@@ -123,7 +154,9 @@ def verify_receipt(
 
     predicate = statement.get("predicate") or {}
     receipt_repository = str(predicate.get("repository") or "")
-    if repository and receipt_repository and receipt_repository != repository:
+    if repository and not receipt_repository:
+        raise ValueError("receipt has no repository; refusing unbound receipt")
+    if repository and receipt_repository != repository:
         raise ValueError(
             f"receipt repository {receipt_repository} does not match {repository}"
         )
@@ -224,6 +257,15 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=int(os.environ.get("REPOSITORY_ID", "0") or 0),
     )
+    parser.add_argument(
+        "--trusted-public-key",
+        default=os.environ.get("TERACLAW_RECEIPT_PUBLIC_KEY_B64", ""),
+        help=(
+            "Pinned Ed25519 public key (base64, 32 raw bytes) the receipt "
+            "signer must match. Required whenever --receipt is given; the "
+            "envelope's own key is never trusted on its own."
+        ),
+    )
     parser.add_argument("--name", default="TeraClaw verified work")
     parser.add_argument("--title", default="TeraClaw verify")
     parser.add_argument(
@@ -253,6 +295,7 @@ def main(argv: list[str] | None = None) -> int:
                 head_sha=args.head_sha,
                 repository=repository,
                 repository_id=args.repository_id,
+                trusted_public_key_b64=args.trusted_public_key,
             )
         except Exception as exc:
             print(f"receipt verification failed: {exc}", file=sys.stderr)
